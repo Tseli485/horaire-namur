@@ -210,3 +210,13 @@ def test_regime45_sans_jour(env):
     S[('u1', 'horaire')]['p1']['jour_45'] = None
     H._MEDEX_PROFIL.clear()
     assert hm.get('/api/agents').get_json()['DUPONT']['regime_4_5'] is None
+
+
+def test_compteur_medex_en_texte(env):
+    H, hm, _, tmp = env
+    S[('u1', 'quotas')]['p1']['2027'] = {'conge_annuel': '28', 'maladie': 0}
+    H._MEDEX_PROFIL.clear()
+    assert hm.get('/api/capitals/DUPONT/2027').get_json()['vacances'] == 28
+    assert hm.get('/api/entitlements/DUPONT/2027').status_code == 200
+    assert hm.get('/api/balance/DUPONT/2027').status_code == 200
+    assert S[('u1', 'quotas')]['p1']['2027']['conge_annuel'] == '28'   # MEDEX non réécrit

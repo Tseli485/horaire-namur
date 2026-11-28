@@ -551,6 +551,19 @@ def _vue_profil(data, aid):
             "fiches": json.loads(json.dumps((data.get("fiches_rh") or {}).get(aid) or {}))}
 
 
+def _nombre(v):
+    """Compteur MEDEX -> nombre (MEDEX peut stocker « 28 » en texte)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        f = float(str(v).replace(",", ".").strip())
+    except ValueError:
+        return None
+    return int(f) if f.is_integer() else f
+
+
 def _vue_medex(p, pid):
     """Les mêmes réglages lus dans MEDEX (seules les valeurs présentes)."""
     h = (p.get("horaire") or {}).get(pid) if isinstance(p.get("horaire"), dict) else None
@@ -569,7 +582,7 @@ def _vue_medex(p, pid):
     qp = qall.get(pid) if isinstance(qall.get(pid), dict) else qall.get("default")   # comme MEDEX
     for y, v in (qp or {}).items():
         if isinstance(v, dict):
-            q[str(y)] = {hk: v.get(mk) for hk, mk in _QUOTA_CLES}
+            q[str(y)] = {hk: _nombre(v.get(mk)) for hk, mk in _QUOTA_CLES}
     fp = (p.get("fiches_rh") or {}).get(pid) if isinstance(p.get("fiches_rh"), dict) else None
     return {"horaire": hv, "quotas": q,
             "fiches": json.loads(json.dumps(fp)) if isinstance(fp, dict) else {}}
