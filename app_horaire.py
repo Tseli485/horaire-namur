@@ -16,7 +16,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request, Response, session, redirect, g, has_request_context
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from horaire_agent import get_shift, MONTH_NAMES_FR, DAY_NAMES_FR, CYCLE_LEN, ANCHOR
+from horaire_agent import get_shift, MONTH_NAMES_FR, DAY_NAMES_FR, CYCLE_LEN, ANCHOR, OFFSET_TO_TEAM
 from conges_bosa import LEAVE_CATALOG, get_public_holidays, get_vac_entitlement, get_sick_capital
 
 app = Flask(__name__)
@@ -309,10 +309,11 @@ def _save_fichier(data):
 MEDEX_SB_URL = "https://qzpnfzveszatcijosgmp.supabase.co"
 MEDEX_SB_KEY = ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InF6cG5menZlc3phdGNpam9zZ21wIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU0MjIxMTcsImV4cCI6MjEwMDk5ODExN30.V_hjA0XfqlcHNbs4WGoPNcgYjWc-qwiqZhfgl4kiIKs")
 MEDEX_WEB = "https://medex-manager.onrender.com"
-_SECRETS_AGENT = ("pin_hash", "google", "medex")   # jamais envoyés au navigateur
+_SECRETS_AGENT = ("pin_hash", "google", "medex", "profil_avant_fusion")   # jamais envoyés au navigateur
 _MEDEX_TOKENS = {}     # aid -> (access_token, expiration)
 _MEDEX_REFRESH = {}    # aid -> dernier refresh_token (rotatif)
 _MEDEX_CACHE = {}      # aid -> (horodatage, calendrier commun)
+_MEDEX_PROFIL = {}     # aid -> (horodatage, {horaire, quotas, fiches_rh} de MEDEX)
 _MEDEX_ETAT = {}       # aid -> {"ok": bool, "erreur": str, "quand": "HH:MM"}
 _MEDEX_PANNE = {}      # aid -> horodatage jusqu'auquel on ne réessaie pas
 _MEDEX_DELAI = 4       # secondes max par appel réseau (un seul worker)
@@ -499,6 +500,210 @@ def _appliquer(com, diff):
     return com
 
 
+# ── Fusion du profil : équipe, 4/5, soldes, fiche RH (depuis le 28/11/2026) ──
+# Pour un agent relié, ces réglages vivent dans les collections MEDEX
+# `horaire`, `quotas` et `fiches_rh` (profil `pid` du calendrier commun).
+# MEDEX fait foi ; une valeur absente de MEDEX est complétée par celle
+# d'HoraireManager (jamais l'inverse). La copie HoraireManager d'avant la
+# fusion est conservée dans agents[aid].profil_avant_fusion (hors de la
+# liaison : elle survit à « Délier » et à « Relier à nouveau »). La complétion
+# HoraireManager -> MEDEX n'a lieu qu'UNE fois, à la fusion initiale ; ensuite
+# MEDEX fait foi, y compris quand une valeur y est retirée.
+_PROFIL_COLLS = ("horaire", "quotas", "fiches_rh")
+_PROFIL_HORAIRE = ("team_offset", "regime_4_5", "work_regime", "mi_temps_anchor")
+_QUOTA_CLES = (("vacances", "conge_annuel"), ("maladie", "maladie"), ("reliquat", "reliquat"))
+_ABSENT = object()
+
+
+def _profil_lire(aid, lien, force=False):
+    c = _MEDEX_PROFIL.get(aid)
+    if c and not force and time.time() - c[0] < 10:
+        return json.loads(json.dumps(c[1]))
+    tok = _medex_access(aid, lien)
+    p = {}
+    for col in _PROFIL_COLLS:
+        rows = _sb_http("GET", f"/rest/v1/donnees_agent?collection=eq.{col}&select=payload", tok)
+        p[col] = rows[0]["payload"] if rows else None
+    _MEDEX_PROFIL[aid] = (time.time(), json.loads(json.dumps(p)))
+    return p
+
+
+def _profil_ecrire(aid, lien, p, cols):
+    tok = _medex_access(aid, lien)
+    for col in cols:
+        _sb_http("POST", "/rest/v1/donnees_agent", tok,
+                 body={"user_id": lien["uid"], "collection": col, "payload": p[col]},
+                 prefer="resolution=merge-duplicates,return=minimal")
+    _MEDEX_PROFIL[aid] = (time.time(), json.loads(json.dumps(p)))
+
+
+def _vue_profil(data, aid):
+    """Réglages synchronisés de l'agent, côté HoraireManager."""
+    ag = (data.get("agents") or {}).get(aid) or {}
+    caps = (data.get("capitals") or {}).get(aid) or {}
+    rel = (data.get("reliquats") or {}).get(aid) or {}
+    q = {}
+    for y in set(caps) | set(rel):
+        c = caps.get(y) or {}
+        q[str(y)] = {"vacances": c.get("vacances"), "maladie": c.get("maladie"),
+                     "reliquat": rel.get(y)}
+    return {"horaire": {k: ag.get(k) for k in _PROFIL_HORAIRE}, "quotas": q,
+            "fiches": json.loads(json.dumps((data.get("fiches_rh") or {}).get(aid) or {}))}
+
+
+def _vue_medex(p, pid):
+    """Les mêmes réglages lus dans MEDEX (seules les valeurs présentes)."""
+    h = (p.get("horaire") or {}).get(pid) if isinstance(p.get("horaire"), dict) else None
+    hv = {}
+    if isinstance(h, dict):
+        if h.get("team_offset") is not None:
+            hv["team_offset"] = int(h["team_offset"])
+        if "regime_45" in h:
+            j45 = h.get("jour_45")
+            hv["regime_4_5"] = int(j45) if (h.get("regime_45") and j45 is not None) else None
+        for k in ("work_regime", "mi_temps_anchor"):
+            if k in h:
+                hv[k] = h[k]
+    q = {}
+    qall = p.get("quotas") if isinstance(p.get("quotas"), dict) else {}
+    qp = qall.get(pid) if isinstance(qall.get(pid), dict) else qall.get("default")   # comme MEDEX
+    for y, v in (qp or {}).items():
+        if isinstance(v, dict):
+            q[str(y)] = {hk: v.get(mk) for hk, mk in _QUOTA_CLES}
+    fp = (p.get("fiches_rh") or {}).get(pid) if isinstance(p.get("fiches_rh"), dict) else None
+    return {"horaire": hv, "quotas": q,
+            "fiches": json.loads(json.dumps(fp)) if isinstance(fp, dict) else {}}
+
+
+def _profil_fusionner(local, mx, initiale):
+    """MEDEX fait foi. Fusion initiale (une seule fois) : ce qui manque dans
+    MEDEX vient d'HoraireManager ; un compteur à 0 dans MEDEX compte comme non
+    saisi (MEDEX enregistre 0 pour tout compteur laissé vide). Ensuite, MEDEX
+    seul : une valeur retirée dans MEDEX disparaît aussi d'HoraireManager."""
+    h = dict(local["horaire"]); h.update(mx["horaire"])
+    if not initiale:
+        return {"horaire": h, "quotas": json.loads(json.dumps(mx["quotas"])),
+                "fiches": json.loads(json.dumps(mx["fiches"]))}
+    q = {}
+    for y in set(local["quotas"]) | set(mx["quotas"]):
+        a, b = local["quotas"].get(y) or {}, mx["quotas"].get(y) or {}
+        q[y] = {}
+        for k, _ in _QUOTA_CLES:
+            vb, va = b.get(k), a.get(k)
+            vide_mx = vb is None or (vb == 0 and k != "reliquat")
+            q[y][k] = va if (vide_mx and va not in (None, 0)) else vb if vb is not None else va
+    f = dict(local["fiches"]); f.update(mx["fiches"])
+    return {"horaire": h, "quotas": q, "fiches": f}
+
+
+def _profil_appliquer_local(data, aid, vue):
+    ag = data["agents"][aid]
+    for k, v in vue["horaire"].items():
+        if k == "team_offset" and v is None:
+            continue
+        ag[k] = v
+    caps = data.setdefault("capitals", {}).setdefault(aid, {})
+    rel = data.setdefault("reliquats", {}).setdefault(aid, {})
+    for y, v in vue["quotas"].items():
+        c = caps.setdefault(y, {})
+        for k in ("vacances", "maladie"):
+            if v.get(k) is None:
+                c.pop(k, None)
+            else:
+                c[k] = v[k]
+        if v.get("reliquat") is None:
+            rel.pop(y, None)
+        else:
+            rel[y] = v["reliquat"]
+    data.setdefault("fiches_rh", {})[aid] = json.loads(json.dumps(vue["fiches"]))
+
+
+def _profil_vers_medex(p, pid, avant, apres):
+    """Reporte dans les collections MEDEX (p) les champs changés entre deux
+    vues. Retourne les collections modifiées."""
+    cols = set()
+    hd = {k: v for k, v in apres["horaire"].items() if avant["horaire"].get(k, _ABSENT) != v}
+    if "team_offset" in hd and hd["team_offset"] is None:
+        del hd["team_offset"]
+    if hd:
+        H = p["horaire"] if isinstance(p.get("horaire"), dict) else {}
+        e = H.get(pid) if isinstance(H.get(pid), dict) else {}
+        if "team_offset" in hd:
+            e["team_offset"] = int(hd["team_offset"])
+            e["equipe"] = OFFSET_TO_TEAM.get(e["team_offset"])
+        if "regime_4_5" in hd:
+            e["regime_45"] = hd["regime_4_5"] is not None
+            if hd["regime_4_5"] is not None:
+                e["jour_45"] = int(hd["regime_4_5"])
+        for k in ("work_regime", "mi_temps_anchor"):
+            if k in hd:
+                e[k] = hd[k]
+        H[pid] = e; p["horaire"] = H; cols.add("horaire")
+    Q = p["quotas"] if isinstance(p.get("quotas"), dict) else {}
+    per = Q.get(pid) if isinstance(Q.get(pid), dict) else \
+        json.loads(json.dumps(Q.get("default") if isinstance(Q.get("default"), dict) else {}))
+    vide = {k: None for k, _ in _QUOTA_CLES}
+    for y in set(avant["quotas"]) | set(apres["quotas"]):
+        a, b = avant["quotas"].get(y) or {}, apres["quotas"].get(y) or vide
+        for hk, mk in _QUOTA_CLES:
+            if a.get(hk) != b.get(hk):
+                ent = per.setdefault(y, {})
+                if b.get(hk) is None:
+                    ent.pop(mk, None)
+                else:
+                    ent[mk] = b[hk]
+                cols.add("quotas")
+    if "quotas" in cols:
+        Q[pid] = per; p["quotas"] = Q
+    F = p["fiches_rh"] if isinstance(p.get("fiches_rh"), dict) else {}
+    fper = F.get(pid) if isinstance(F.get(pid), dict) else {}
+    for y in set(avant["fiches"]) | set(apres["fiches"]):
+        if avant["fiches"].get(y, _ABSENT) != apres["fiches"].get(y, _ABSENT):
+            if y in apres["fiches"]:
+                fper[y] = json.loads(json.dumps(apres["fiches"][y]))
+            else:
+                fper.pop(y, None)
+            cols.add("fiches_rh")
+    if "fiches_rh" in cols:
+        F[pid] = fper; p["fiches_rh"] = F
+    return cols
+
+
+def _profil_superposer(data, aid, lien, com):
+    """Lit le profil MEDEX, complète les manques par HoraireManager (écrit
+    dans MEDEX), puis remplace la copie locale. Retourne la vue de référence."""
+    pid = str(com.get("pid") or "")
+    if not pid:
+        return None
+    p = _profil_lire(aid, lien)
+    local = _vue_profil(data, aid)
+    ag = data["agents"][aid]
+    initiale = not ag.get("profil_avant_fusion")
+    mx = _vue_medex(p, pid)
+    fusion = _profil_fusionner(local, mx, initiale)
+    cols = _profil_vers_medex(p, pid, mx, fusion)
+    if cols:
+        # Complétion initiale : si l'écriture échoue, l'exception remonte
+        # (traitée comme une panne) et la fusion initiale sera refaite.
+        _profil_ecrire(aid, lien, p, cols)
+    if initiale:
+        copie = {"le": date.today().isoformat(), "medex_uid": lien.get("uid"), "vue": local}
+        brut = _load_fichier()
+        if aid in brut.get("agents", {}) and not brut["agents"][aid].get("profil_avant_fusion"):
+            brut["agents"][aid]["profil_avant_fusion"] = copie
+            _save_fichier(brut)
+        ag["profil_avant_fusion"] = copie
+    if fusion != local:
+        # Copie locale tenue à jour : si MEDEX devient injoignable, HoraireManager
+        # affiche les derniers chiffres de MEDEX, pas les anciens.
+        brut = _load_fichier()
+        if aid in brut.get("agents", {}):
+            _profil_appliquer_local(brut, aid, fusion)
+            _save_fichier(brut)
+    _profil_appliquer_local(data, aid, fusion)
+    return fusion
+
+
 def medex_superposer(data, aid=None):
     """Remplace la partie de l'agent connecté par le calendrier commun."""
     if not has_request_context():
@@ -531,9 +736,21 @@ def medex_superposer(data, aid=None):
                           if e.get("debut") and not e.get("rattache_a")]
         data.setdefault("remarks", {})[aid] = dict(com["remarques"])
         data.setdefault("shift_overrides", {})[aid] = dict(com["postes"])
+        try:
+            _profil_superposer(data, aid, lien, com)
+        except MedexARefaire:
+            _MEDEX_ETAT[aid] = {"ok": False, "erreur": "Liaison MEDEX expirée", "quand": time.strftime("%H:%M")}
+            en_ligne = False
+        except Exception as e:
+            _MEDEX_PANNE[aid] = time.time() + _MEDEX_PAUSE
+            _MEDEX_ETAT[aid] = {"ok": False, "erreur": str(e)[:120], "quand": time.strftime("%H:%M")}
+            en_ligne = False
     # Instantané de référence : les changements de la requête seront
     # calculés par rapport à lui (en ligne : le commun ; sinon : la copie locale).
-    g.medex_snap = (aid, json.loads(json.dumps(_vue_agent(data, aid))), en_ligne)
+    vue = _vue_agent(data, aid)
+    vue["profil"] = _vue_profil(data, aid)
+    vue["pid"] = str((com or {}).get("pid") or "") if en_ligne else ""
+    g.medex_snap = (aid, json.loads(json.dumps(vue)), en_ligne)
 
 
 def medex_pousser(data):
@@ -546,6 +763,9 @@ def medex_pousser(data):
     if not lien:
         return
     apres = _vue_agent(data, aid)
+    apres["profil"] = _vue_profil(data, aid)
+    apres["pid"] = avant.get("pid", "")
+    profil_change = avant.get("profil") is not None and apres["profil"] != avant["profil"]
     diff = {"suppr": [k for k in avant["evts"] if k not in apres["evts"]],
             "maj": [v for k, v in apres["evts"].items() if avant["evts"].get(k) != v],
             "nouveaux": [k for k in apres["evts"] if k not in avant["evts"]],
@@ -555,7 +775,8 @@ def medex_pousser(data):
                     if avant["rem"].get(k) != apres["rem"].get(k)},
             "postes": {k: apres["postes"].get(k) for k in set(avant["postes"]) | set(apres["postes"])
                        if avant["postes"].get(k) != apres["postes"].get(k)}}
-    if not (diff["suppr"] or diff["maj"] or diff["rem"] or diff["postes"]):
+    cal_change = bool(diff["suppr"] or diff["maj"] or diff["rem"] or diff["postes"])
+    if not (cal_change or profil_change):
         return
     if lien.get("a_refaire"):
         raise MedexIndisponible("Liaison MEDEX expirée : Mon compte → Liaison MEDEX Manager → "
@@ -566,8 +787,14 @@ def medex_pousser(data):
     if _MEDEX_REFRESH.get(aid):
         lien["refresh"] = _MEDEX_REFRESH[aid]
     try:
-        com = _commun_lire(aid, lien, force=True)
-        _commun_ecrire(aid, lien, _appliquer(com, diff))
+        if cal_change:
+            com = _commun_lire(aid, lien, force=True)
+            _commun_ecrire(aid, lien, _appliquer(com, diff))
+        if profil_change and avant.get("pid"):
+            p = _profil_lire(aid, lien, force=True)
+            cols = _profil_vers_medex(p, avant["pid"], avant["profil"], apres["profil"])
+            if cols:
+                _profil_ecrire(aid, lien, p, cols)
         _MEDEX_ETAT[aid] = {"ok": True, "erreur": "", "quand": time.strftime("%H:%M")}
     except MedexARefaire:
         raise MedexIndisponible("Liaison MEDEX expirée : Mon compte → Liaison MEDEX Manager → "
@@ -609,6 +836,7 @@ def api_medex_link():
                     ev.pop(k, None)
         _MEDEX_TOKENS.pop(aid, None); _MEDEX_REFRESH.pop(aid, None)
         _MEDEX_CACHE.pop(aid, None); _MEDEX_PANNE.pop(aid, None); _MEDEX_ETAT.pop(aid, None)
+        _MEDEX_PROFIL.pop(aid, None)
         _save_fichier(data)
         return jsonify({"ok": True})
     body = request.json or {}

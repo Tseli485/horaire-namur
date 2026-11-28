@@ -168,6 +168,13 @@ ou `conges_bosa.py` — ils sont importés par `app_horaire.py`.
 - **Events `doc`** : suppression / confirmation refusées dans HM (400) → à gérer dans MEDEX.
 - **Délier** : retire `doc`, `_commun`, `uid` des events de l'agent (redeviennent normaux).
 - Routes : `GET /api/medex/status`, `POST|DELETE /api/medex/link`.
+- **Fusion du profil (28/11/2026)** : pour un agent lié, équipe (`team_offset`↔`horaire[pid].team_offset/equipe`),
+  4/5 (`regime_4_5`↔`regime_45`+`jour_45`), `work_regime`, `mi_temps_anchor`, soldes
+  (`capitals[y].vacances/maladie`, `reliquats[y]` ↔ `quotas[pid][y].conge_annuel/maladie/reliquat`, repli `quotas.default`)
+  et fiches RH (`fiches_rh[pid][y]`) vivent dans MEDEX (`_profil_superposer` / `_profil_vers_medex`, cache 10 s).
+  **MEDEX fait foi.** Fusion initiale UNE fois : ce qui manque dans MEDEX (ou compteur à 0 = non saisi) est complété
+  par HM ; ensuite une valeur retirée dans MEDEX disparaît aussi de HM. Copie d'avant fusion :
+  `agents[aid].profil_avant_fusion` (survit à Délier/Relier, jamais envoyée au navigateur). Tests : `tests/test_fusion_profil.py`.
 - Tests bout-en-bout HM⇄MEDEX : `outils_captures_horaire.py` (dépôt MEDEX) les rejoue avec un
   Supabase simulé en mémoire et régénère les captures du mode d'emploi.
 - Mode d'emploi HoraireManager : `partage/HoraireManager_Mode_emploi.pdf` du dépôt MEDEX,
