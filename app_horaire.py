@@ -701,6 +701,20 @@ def _short_leave_label(code, label):
         return "Maladie"
     return (label.split()[0] if label else code)
 
+def _type_et_raison(ev):
+    """(type de congé, raison) affichés sur la grille. Le type est le libellé
+    avant « — » (« Congé annuel — demande 2026-012 » -> « Congé annuel ») :
+    le numéro de document et le nom d'une personne soignée ne s'affichent pas.
+    La raison est la note de l'absence (motif MIOF, lien de parenté…), envoyée
+    par MEDEX v1.59 ou saisie dans HoraireManager."""
+    label = (ev.get("label") or LEAVE_CATALOG.get(ev.get("code"), {}).get("label")
+             or ev.get("code") or "")
+    typ = label.split(" — ")[0].strip()
+    raison = " ".join(str(ev.get("note") or "").split())
+    if len(raison) > 80:
+        raison = raison[:79].rstrip() + "…"
+    return typ, raison
+
 def get_day_info(d: date, agent_id: str, data: dict) -> dict:
     agent   = data["agents"][agent_id]
     offset  = agent["team_offset"]
@@ -800,11 +814,13 @@ def get_day_info(d: date, agent_id: str, data: dict) -> dict:
     if d in hols:
         eff, code, label = hols[d][0], hols[d][0], hols[d][1]
     label_short = None
+    type_label, raison = None, ""
     if events:
         ev = events[0]
         eff, code, label = ev["code"], ev["code"], ev["label"]
         ev_status = ev.get("status", "accepte")   # anciens congés = acceptés
         label_short = _short_leave_label(ev["code"], label)
+        type_label, raison = _type_et_raison(ev)
 
     # ── JOUR 4/5 (priorité SUR fériés/ponts, sous congés explicites/overrides) ──
     # Un jour 4/5 reste affiché 4/5 même si c'est un jour férié.
@@ -834,6 +850,7 @@ def get_day_info(d: date, agent_id: str, data: dict) -> dict:
     return {"date": d.isoformat(), "day_num": d.day, "day_name": DAY_NAMES_FR[d.weekday()],
             "weekday": d.weekday(), "base": base, "effective": eff,
             "code": code, "label": label, "label_short": label_short, "color": color,
+            "type_label": type_label, "raison": raison,
             "event_status": ev_status,
             "is_today": d == date.today(), "events": events, "remark": "",
             "decale_38": decale_38, "decale_r": decale_r}
@@ -4983,6 +5000,9 @@ function clearCalendar() {
   document.getElementById('cal-grid').innerHTML='<div style="color:var(--muted);font-size:13px;padding:20px;grid-column:span 7">Sélectionnez un agent pour afficher le calendrier.</div>';
 }
 
+function _escTxt(t){
+  return String(t||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function renderGrid(cal) {
   const grid = document.getElementById('cal-grid');
   const days_hdr = ['Lun','Mar','Mer','Jeu','Ven','Sam','Dim'];
@@ -5014,7 +5034,8 @@ function renderGrid(cal) {
       nCls=pend?'n-amber':'n-green'; pCls=pend?'p-amber':'p-green';
       const sh=day.label_short||day.label||code;
       pillTxt=(pend?'⏳ ':'')+sh;   // ex: "Maladie", "Congé"
-      reasonTxt='';
+      // Type de congé suivi de la raison (motif MIOF, lien de parenté…)
+      reasonTxt=_escTxt((day.type_label||'')+(day.raison?' — '+day.raison:''));
     } else if(base==='M'){
       bCls='b-red';    cCls='c-red';    nCls='n-red';    pCls='p-red';    pillTxt='MATIN';
     } else if(base==='S'){
