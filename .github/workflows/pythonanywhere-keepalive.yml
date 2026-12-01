@@ -1,0 +1,39 @@
+name: PythonAnywhere Keep-Alive
+
+on:
+  schedule:
+    # 1er de chaque mois à 08h00 UTC
+    - cron: "0 8 1 * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Vérifier le compte PythonAnywhere
+        id: check
+        run: |
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" \
+            -H "Authorization: Token ${{ secrets.PYTHONANYWHERE_TOKEN }}" \
+            "https://www.pythonanywhere.com/api/v0/user/Tseli/webapps/")
+          HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+          echo "status=$HTTP_STATUS" >> "$GITHUB_OUTPUT"
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "OK - compte actif (HTTP $HTTP_STATUS)"
+          else
+            echo "ERREUR - statut inattendu: $HTTP_STATUS"
+            exit 1
+          fi
+
+      - name: Recharger l'app web
+        run: |
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" -X POST \
+            -H "Authorization: Token ${{ secrets.PYTHONANYWHERE_TOKEN }}" \
+            "https://www.pythonanywhere.com/api/v0/user/Tseli/webapps/tseli.pythonanywhere.com/reload/")
+          HTTP_STATUS=$(echo "$RESPONSE" | grep "HTTP_STATUS:" | cut -d: -f2)
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "OK - app rechargée (HTTP $HTTP_STATUS)"
+          else
+            echo "ERREUR rechargement - statut: $HTTP_STATUS"
+            exit 1
+          fi
